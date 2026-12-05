@@ -310,9 +310,9 @@ public class LidMonitorWatcher : Form
     {
         if (m.Msg == WM_DISPLAYCHANGE && _lastLidState == 0)
         {
-            // 合盖期间 Windows 完成显示器拓扑切换后，延迟 600ms 立即关闭 2 号屏
+            // 合盖期间 Windows 完成显示器拓扑切换后，延迟 1500ms 再关闭 2 号屏，避免被显卡收尾信号唤醒
             _offTimer.Stop();
-            _offTimer.Interval = 600;
+            _offTimer.Interval = 1500;
             _offTimer.Start();
         }
         else if (m.Msg == WM_POWERBROADCAST && m.WParam.ToInt32() == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
