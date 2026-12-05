@@ -8,6 +8,7 @@ using System.Windows.Forms;
 
 public class LidMonitorWatcher : Form
 {
+    private const int WM_DISPLAYCHANGE = 0x007E;
     private const int WM_POWERBROADCAST = 0x0218;
     private const int PBT_POWERSETTINGCHANGE = 0x8013;
     private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
@@ -172,6 +173,7 @@ public class LidMonitorWatcher : Form
     private IntPtr _moveSizeHook = IntPtr.Zero;
     private readonly WinEventDelegate _winEventCallback;
     private int? _lastLidState = null;
+    private readonly int _defaultDelayMs;
     private readonly System.Windows.Forms.Timer _offTimer;
     private readonly System.Windows.Forms.Timer _debounceSnapshotTimer;
     private readonly System.Windows.Forms.Timer _restorePollTimer;
@@ -190,8 +192,9 @@ public class LidMonitorWatcher : Form
         this.FormBorderStyle = FormBorderStyle.None;
         this.Opacity = 0;
 
+        _defaultDelayMs = Math.Max(300, delayMs);
         _offTimer = new System.Windows.Forms.Timer();
-        _offTimer.Interval = Math.Max(300, delayMs);
+        _offTimer.Interval = _defaultDelayMs;
         _offTimer.Tick += (s, e) =>
         {
             _offTimer.Stop();
@@ -305,7 +308,14 @@ public class LidMonitorWatcher : Form
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WM_POWERBROADCAST && m.WParam.ToInt32() == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
+        if (m.Msg == WM_DISPLAYCHANGE && _lastLidState == 0)
+        {
+            // 合盖期间 Windows 完成显示器拓扑切换后，延迟 600ms 立即关闭 2 号屏
+            _offTimer.Stop();
+            _offTimer.Interval = 600;
+            _offTimer.Start();
+        }
+        else if (m.Msg == WM_POWERBROADCAST && m.WParam.ToInt32() == PBT_POWERSETTINGCHANGE && m.LParam != IntPtr.Zero)
         {
             Guid settingGuid = (Guid)Marshal.PtrToStructure(m.LParam, typeof(Guid));
             if (settingGuid == GUID_LIDSWITCH_STATE_CHANGE)
@@ -319,11 +329,12 @@ public class LidMonitorWatcher : Form
                 {
                     if (lidState == 0)
                     {
-                        // 合盖：立即冻结快照（不再补记，避免记录到已开始迁移的窗口），延迟熄灭外接显示器
+                        // 合盖：冻结快照，等系统完成切屏后再熄灭外接显示器（默认 2500ms，若期间触发 WM_DISPLAYCHANGE 会顺延）
                         _debounceSnapshotTimer.Stop();
                         _restorePollTimer.Stop();
                         _pendingRestore = false;
                         _offTimer.Stop();
+                        _offTimer.Interval = Math.Max(2500, _defaultDelayMs);
                         _offTimer.Start();
                     }
                     else if (lidState == 1)
@@ -496,21 +507,7 @@ public class LidMonitorWatcher : Form
                     {
                         for (int i = 0; i < count; i++)
                         {
-                            if (powerMode == VCP_POWER_ON)
-                            {
-                                // 唤醒时直接发送指令，不做前置 GetVCP 读取（部分显示器待机时拒绝读取但可接收唤醒）
-                                SetVCPFeature(monitors[i].hPhysicalMonitor, VCP_POWER_MODE, VCP_POWER_ON);
-                            }
-                            else
-                            {
-                                int vct;
-                                uint cur, max;
-                                // 息屏时仅对支持 DDC/CI VCP 0xD6 的外接显示器生效，跳过笔记本内屏
-                                if (GetVCPFeatureAndVCPFeatureReply(monitors[i].hPhysicalMonitor, VCP_POWER_MODE, out vct, out cur, out max))
-                                {
-                                    SetVCPFeature(monitors[i].hPhysicalMonitor, VCP_POWER_MODE, powerMode);
-                                }
-                            }
+                            SetVCPFeature(monitors[i].hPhysicalMonitor, VCP_POWER_MODE, powerMode);
                         }
                     }
                     finally
