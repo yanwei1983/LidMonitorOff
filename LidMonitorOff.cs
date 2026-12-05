@@ -16,6 +16,11 @@ public class LidMonitorWatcher : Form
     private const uint VCP_POWER_ON = 0x01;
     private const uint VCP_POWER_STANDBY = 0x04;
 
+    private const uint WM_SYSCOMMAND = 0x0112;
+    private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+    private static readonly IntPtr SC_MONITORPOWER = new IntPtr(0xF170);
+    private static readonly IntPtr MONITOR_ON = new IntPtr(-1);
+
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int DWMWA_CLOAKED = 14;
@@ -33,6 +38,8 @@ public class LidMonitorWatcher : Form
     private const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
     private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+    private const int SM_CMONITORS = 80;
+    private static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
     private static Guid GUID_LIDSWITCH_STATE_CHANGE = new Guid("BA3E0F4D-B817-4094-A2D1-D56379E6A0F3");
 
@@ -87,6 +94,12 @@ public class LidMonitorWatcher : Form
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterPowerSettingNotification(IntPtr Handle);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int ChangeDisplaySettingsEx(string lpszDeviceName, IntPtr lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
@@ -148,6 +161,12 @@ public class LidMonitorWatcher : Form
     [DllImport("user32.dll")]
     private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
 
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
+
     private IntPtr _notifyHandle = IntPtr.Zero;
     private IntPtr _foregroundHook = IntPtr.Zero;
     private IntPtr _moveSizeHook = IntPtr.Zero;
@@ -198,28 +217,37 @@ public class LidMonitorWatcher : Form
         _foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _winEventCallback, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         _moveSizeHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, IntPtr.Zero, _winEventCallback, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
-        // 开盖后轮询等待 1 号屏恢复连接，再还原窗口位置
+        // 开盖后轮询等待 1 号屏恢复连接（用实时 SM_CMONITORS 避免 WinForms 缓存延迟）
         _restorePollTimer = new System.Windows.Forms.Timer();
-        _restorePollTimer.Interval = 400;
+        _restorePollTimer.Interval = 350;
         _restorePollTimer.Tick += (s, e) =>
         {
             _restoreAttempts++;
-            int currentScreens = Screen.AllScreens.Length;
-            if ((_savedScreenCount >= 2 && currentScreens >= _savedScreenCount) || _restoreAttempts >= 18)
+            int currentScreens = GetSystemMetrics(SM_CMONITORS);
+            if ((_savedScreenCount >= 2 && currentScreens >= _savedScreenCount) || _restoreAttempts >= 25)
             {
                 _restorePollTimer.Stop();
-                // 稍等系统完成显示器拓扑切换后再还原
-                var settleTimer = new System.Windows.Forms.Timer();
-                settleTimer.Interval = 500;
-                settleTimer.Tick += (st, se) =>
+                // 800ms 首次还原，1800ms 二次校对（防止 Windows 自身延迟重排覆盖）
+                var firstTimer = new System.Windows.Forms.Timer();
+                firstTimer.Interval = 800;
+                firstTimer.Tick += (st, se) =>
                 {
-                    settleTimer.Stop();
-                    settleTimer.Dispose();
-                    TurnOnMonitors();
+                    firstTimer.Stop();
+                    firstTimer.Dispose();
                     RestoreWindowLayout();
-                    _pendingRestore = false;
+
+                    var secondTimer = new System.Windows.Forms.Timer();
+                    secondTimer.Interval = 1000;
+                    secondTimer.Tick += (st2, se2) =>
+                    {
+                        secondTimer.Stop();
+                        secondTimer.Dispose();
+                        RestoreWindowLayout();
+                        _pendingRestore = false;
+                    };
+                    secondTimer.Start();
                 };
-                settleTimer.Start();
+                firstTimer.Start();
             }
         };
 
@@ -253,7 +281,7 @@ public class LidMonitorWatcher : Form
 
     private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
     {
-        if (_lastLidState != 0 && !_pendingRestore && Screen.AllScreens.Length >= 2)
+        if (_lastLidState != 0 && !_pendingRestore && GetSystemMetrics(SM_CMONITORS) >= 2)
         {
             _debounceSnapshotTimer.Stop();
             _debounceSnapshotTimer.Start();
@@ -291,12 +319,8 @@ public class LidMonitorWatcher : Form
                 {
                     if (lidState == 0)
                     {
-                        // 合盖：若此时双屏仍在线则补记一次，随后停止刷新快照并延迟熄灭外接显示器
+                        // 合盖：立即冻结快照（不再补记，避免记录到已开始迁移的窗口），延迟熄灭外接显示器
                         _debounceSnapshotTimer.Stop();
-                        if (!_pendingRestore && Screen.AllScreens.Length >= 2)
-                        {
-                            CaptureWindowLayout();
-                        }
                         _restorePollTimer.Stop();
                         _pendingRestore = false;
                         _offTimer.Stop();
@@ -324,7 +348,7 @@ public class LidMonitorWatcher : Form
 
     private void CaptureWindowLayout()
     {
-        int screenCount = Screen.AllScreens.Length;
+        int screenCount = GetSystemMetrics(SM_CMONITORS);
         if (screenCount < 2)
         {
             return;
@@ -419,11 +443,13 @@ public class LidMonitorWatcher : Form
                     continue;
                 }
 
-                // 先还原，再移回原显示器，再重新最大化
+                // 先还原，再用物理坐标移回原显示器，最后重新最大化
                 ShowWindow(item.Handle, SW_RESTORE);
-                WINDOWPLACEMENT normalWp = item.Placement;
-                normalWp.showCmd = SW_SHOWNORMAL;
-                SetWindowPlacement(item.Handle, ref normalWp);
+                int targetX = item.ActualRect.Left + 80;
+                int targetY = item.ActualRect.Top + 80;
+                int normalW = Math.Max(300, item.Placement.rcNormalPosition.Right - item.Placement.rcNormalPosition.Left);
+                int normalH = Math.Max(200, item.Placement.rcNormalPosition.Bottom - item.Placement.rcNormalPosition.Top);
+                SetWindowPos(item.Handle, IntPtr.Zero, targetX, targetY, normalW, normalH, flags);
                 ShowWindow(item.Handle, SW_SHOWMAXIMIZED);
             }
             else if (item.Placement.showCmd == SW_SHOWMINIMIZED)
@@ -506,6 +532,8 @@ public class LidMonitorWatcher : Form
     public static void TurnOnMonitors()
     {
         SetExternalMonitorsPower(VCP_POWER_ON);
+        PostMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_ON);
+        ChangeDisplaySettingsEx(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
     }
 
     protected override void Dispose(bool disposing)
@@ -549,6 +577,12 @@ public class LidMonitorWatcher : Form
     [STAThread]
     public static void Main(string[] args)
     {
+        try
+        {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        catch { }
+
         int delayMs = 1500;
         if (args.Length > 0)
         {
