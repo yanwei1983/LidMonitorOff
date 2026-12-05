@@ -12,13 +12,9 @@ public class LidMonitorWatcher : Form
     private const int PBT_POWERSETTINGCHANGE = 0x8013;
     private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
 
-    private const uint WM_SYSCOMMAND = 0x0112;
-    private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
-    private static readonly IntPtr SC_MONITORPOWER = new IntPtr(0xF170);
-    private static readonly IntPtr MONITOR_OFF = new IntPtr(2);
-    private static readonly IntPtr MONITOR_ON = new IntPtr(-1);
-
-    private const uint MOUSEEVENTF_MOVE = 0x0001;
+    private const byte VCP_POWER_MODE = 0xD6;
+    private const uint VCP_POWER_ON = 0x01;
+    private const uint VCP_POWER_STANDBY = 0x04;
 
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -41,7 +37,16 @@ public class LidMonitorWatcher : Form
     private static Guid GUID_LIDSWITCH_STATE_CHANGE = new Guid("BA3E0F4D-B817-4094-A2D1-D56379E6A0F3");
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
     private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    private struct PHYSICAL_MONITOR
+    {
+        public IntPtr hPhysicalMonitor;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string szPhysicalMonitorDescription;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT
@@ -83,11 +88,23 @@ public class LidMonitorWatcher : Form
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterPowerSettingNotification(IntPtr Handle);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
-
     [DllImport("user32.dll")]
-    private static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+    private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+    [DllImport("dxva2.dll", SetLastError = true)]
+    private static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint pdwNumberOfPhysicalMonitors);
+
+    [DllImport("dxva2.dll", SetLastError = true)]
+    private static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint dwPhysicalMonitorArraySize, [Out] PHYSICAL_MONITOR[] pPhysicalMonitorArray);
+
+    [DllImport("dxva2.dll", SetLastError = true)]
+    private static extern bool DestroyPhysicalMonitors(uint dwPhysicalMonitorArraySize, PHYSICAL_MONITOR[] pPhysicalMonitorArray);
+
+    [DllImport("dxva2.dll", SetLastError = true)]
+    private static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr hMonitor, byte bVCPCode, out int pvct, out uint pdwCurrentValue, out uint pdwMaximumValue);
+
+    [DllImport("dxva2.dll", SetLastError = true)]
+    private static extern bool SetVCPFeature(IntPtr hMonitor, byte bVCPCode, uint dwNewValue);
 
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -198,6 +215,7 @@ public class LidMonitorWatcher : Form
                 {
                     settleTimer.Stop();
                     settleTimer.Dispose();
+                    TurnOnMonitors();
                     RestoreWindowLayout();
                     _pendingRestore = false;
                 };
@@ -206,18 +224,20 @@ public class LidMonitorWatcher : Form
         };
 
         _menu = new ContextMenuStrip();
-        _menu.Items.Add("立即测试熄屏 (2秒后)", null, (s, e) =>
+        _menu.Items.Add("立即测试熄屏 (3秒后自动亮回)", null, (s, e) =>
         {
-            var testTimer = new System.Windows.Forms.Timer();
-            testTimer.Interval = 2000;
-            testTimer.Tick += (ts, te) =>
+            TurnOffMonitors();
+            var wakeTimer = new System.Windows.Forms.Timer();
+            wakeTimer.Interval = 3000;
+            wakeTimer.Tick += (ts, te) =>
             {
-                testTimer.Stop();
-                testTimer.Dispose();
-                TurnOffMonitors();
+                wakeTimer.Stop();
+                wakeTimer.Dispose();
+                TurnOnMonitors();
             };
-            testTimer.Start();
+            wakeTimer.Start();
         });
+        _menu.Items.Add("手动唤醒外接屏", null, (s, e) => TurnOnMonitors());
         _menu.Items.Add("手动还原窗口位置", null, (s, e) => RestoreWindowLayout());
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("退出", null, (s, e) => Application.Exit());
@@ -436,16 +456,56 @@ public class LidMonitorWatcher : Form
         }
     }
 
+    private static void SetExternalMonitorsPower(uint powerMode)
+    {
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr hdc, ref RECT rc, IntPtr data) =>
+        {
+            uint count = 0;
+            if (GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, out count) && count > 0)
+            {
+                var monitors = new PHYSICAL_MONITOR[count];
+                if (GetPhysicalMonitorsFromHMONITOR(hMon, count, monitors))
+                {
+                    try
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (powerMode == VCP_POWER_ON)
+                            {
+                                // 唤醒时直接发送指令，不做前置 GetVCP 读取（部分显示器待机时拒绝读取但可接收唤醒）
+                                SetVCPFeature(monitors[i].hPhysicalMonitor, VCP_POWER_MODE, VCP_POWER_ON);
+                            }
+                            else
+                            {
+                                int vct;
+                                uint cur, max;
+                                // 息屏时仅对支持 DDC/CI VCP 0xD6 的外接显示器生效，跳过笔记本内屏
+                                if (GetVCPFeatureAndVCPFeatureReply(monitors[i].hPhysicalMonitor, VCP_POWER_MODE, out vct, out cur, out max))
+                                {
+                                    SetVCPFeature(monitors[i].hPhysicalMonitor, VCP_POWER_MODE, powerMode);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        DestroyPhysicalMonitors(count, monitors);
+                    }
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+    }
+
     public static void TurnOffMonitors()
     {
-        PostMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_OFF);
+        // 通过 DDC/CI 硬件待机关闭外接显示器，避免在 S0 现代待机系统上触发整机睡眠
+        SetExternalMonitorsPower(VCP_POWER_STANDBY);
     }
 
     public static void TurnOnMonitors()
     {
-        PostMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, MONITOR_ON);
-        mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, UIntPtr.Zero);
-        mouse_event(MOUSEEVENTF_MOVE, -1, 0, 0, UIntPtr.Zero);
+        SetExternalMonitorsPower(VCP_POWER_ON);
     }
 
     protected override void Dispose(bool disposing)
